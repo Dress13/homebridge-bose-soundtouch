@@ -34,6 +34,7 @@ export class SoundTouchAccessory {
   private currentBass = 0;
   private bassMin = 0;
   private bassMax = 0;
+  private bassDefault = 0;
   private bassAvailable = false;
   private currentMute = false;
   private isPoweredOn = false;
@@ -87,7 +88,27 @@ export class SoundTouchAccessory {
     // Setup Input Sources immediately (required for External Accessories)
     this.setupInputSources();
 
-    // Initialize device (async - bass and multi-room added after init)
+    // All remaining services are created here, before the accessory is published.
+    // Services added after publishing get new HAP instance IDs on every start
+    // (hap-nodejs drops the cached IDs of services missing at publish time), which
+    // leaves their tiles on "No Response" in Apple Home when the speaker answers late.
+    // Order: Volume, Bass, Multi-Room, then the optional switches.
+    this.setupBassControl();
+    if (this.deviceConfig.multiRoomEnabled !== false) {
+      this.setupGroupSwitch();
+    }
+    if (this.deviceConfig.tvSourceEnabled === true) {
+      this.setupTVSourceSwitch();
+    }
+    if (this.deviceConfig.partyModeEnabled === true) {
+      this.setupPartySwitch();
+    }
+    if (this.deviceConfig.playingSensorEnabled === true) {
+      this.setupPlayingSensor();
+    }
+    this.setupAnnouncementSwitches();
+
+    // Initialize device (async - only fills in values, adds no services)
     this.initialize();
   }
 
@@ -284,67 +305,94 @@ export class SoundTouchAccessory {
       });
   }
 
-  private async setupBassLightbulb(): Promise<void> {
+  private setupBassControl(): void {
+    const bassName = this.deviceConfig.bassName || 'Bass';
+    const service = this.accessory.addService(
+      this.platform.Service.Fan,
+      bassName,
+      'bass-fan',
+    );
+    service
+      .setCharacteristic(this.platform.Characteristic.Name, bassName)
+      .addCharacteristic(this.platform.Characteristic.ConfiguredName)
+      .setValue(bassName);
+
+    this.televisionService.addLinkedService(service);
+
+    // On/Off: bass at default or min
+    service.getCharacteristic(this.platform.Characteristic.On)
+      .onGet(() => this.currentBass > this.bassMin)
+      .onSet(async (value) => {
+        await this.setBassLevel(() => value ? this.bassDefault : this.bassMin);
+      });
+
+    // RotationSpeed: maps 0-100 to bassMin..bassMax
+    service.getCharacteristic(this.platform.Characteristic.RotationSpeed)
+      .onGet(() => this.bassToPercent(this.currentBass))
+      .onSet(async (value) => {
+        await this.setBassLevel(() => this.percentToBass(value as number));
+      });
+
+    this.bassLightbulbService = service;
+  }
+
+  private async setBassLevel(level: () => number): Promise<void> {
+    // Range not known yet (speaker did not answer during init) - fetch it now
+    if (!this.bassAvailable) {
+      await this.loadBassState();
+    }
+    if (!this.bassAvailable) {
+      throw new this.platform.api.hap.HapStatusError(
+        this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+      );
+    }
+    try {
+      const target = level();
+      await this.client.setBass(target);
+      this.currentBass = target;
+    } catch (error) {
+      this.platform.log.error('Failed to set bass:', error);
+    }
+  }
+
+  // Fills the bass service (created in the constructor) with range and current level
+  private async loadBassState(): Promise<void> {
+    if (!this.bassLightbulbService) {
+      return;
+    }
     try {
       const caps = await this.client.getBassCapabilities();
       if (!caps.bassAvailable) {
+        // Speaker has no bass control - drop the service again
+        this.televisionService.removeLinkedService(this.bassLightbulbService);
+        this.accessory.removeService(this.bassLightbulbService);
+        this.bassLightbulbService = undefined;
+        this.platform.log.info(`${this.accessory.displayName} has no bass control`);
         return;
       }
 
-      this.bassAvailable = true;
+      const bass = await this.client.getBass();
       this.bassMin = caps.bassMin;
       this.bassMax = caps.bassMax;
-
-      // Get current bass level
-      const bass = await this.client.getBass();
+      this.bassDefault = caps.bassDefault;
       this.currentBass = bass.actualbass;
+      this.bassAvailable = true;
 
-      const bassName = this.deviceConfig.bassName || 'Bass';
-      this.bassLightbulbService = this.accessory.addService(
-        this.platform.Service.Fan,
-        bassName,
-        'bass-fan',
-      );
-      this.bassLightbulbService
-        .setCharacteristic(this.platform.Characteristic.Name, bassName)
-        .addCharacteristic(this.platform.Characteristic.ConfiguredName)
-        .setValue(bassName);
-
-      this.televisionService.addLinkedService(this.bassLightbulbService);
-
-      // On/Off: bass at default or min
-      this.bassLightbulbService.getCharacteristic(this.platform.Characteristic.On)
-        .onGet(() => this.currentBass > this.bassMin)
-        .onSet(async (value) => {
-          try {
-            const level = value ? caps.bassDefault : this.bassMin;
-            await this.client.setBass(level);
-            this.currentBass = level;
-          } catch (error) {
-            this.platform.log.error('Failed to set bass:', error);
-          }
-        });
-
-      // RotationSpeed: maps 0-100 to bassMin..bassMax
-      this.bassLightbulbService.getCharacteristic(
+      this.bassLightbulbService.updateCharacteristic(
         this.platform.Characteristic.RotationSpeed,
-      )
-        .onGet(() => this.bassToPercent(this.currentBass))
-        .onSet(async (value) => {
-          try {
-            const level = this.percentToBass(value as number);
-            await this.client.setBass(level);
-            this.currentBass = level;
-          } catch (error) {
-            this.platform.log.error('Failed to set bass:', error);
-          }
-        });
+        this.bassToPercent(this.currentBass),
+      );
+      this.bassLightbulbService.updateCharacteristic(
+        this.platform.Characteristic.On,
+        this.currentBass > this.bassMin,
+      );
 
       this.platform.log.info(
         `${this.accessory.displayName} bass available (${this.bassMin} to ${this.bassMax})`,
       );
-    } catch {
-      // Bass not supported on this device
+    } catch (error) {
+      // Keep the service; the range is fetched again on the next bass change
+      this.platform.log.debug(`${this.accessory.displayName} bass state not loaded:`, error);
     }
   }
 
@@ -1338,23 +1386,8 @@ export class SoundTouchAccessory {
       // Update input source names from config
       this.updateInputSourceNames();
 
-      // Setup bass control if available (order: Volume, Bass, Multi-Room)
-      await this.setupBassLightbulb();
-
-      // Setup optional switches after bass so they appear last
-      if (this.deviceConfig.multiRoomEnabled !== false) {
-        this.setupGroupSwitch();
-      }
-      if (this.deviceConfig.tvSourceEnabled === true) {
-        this.setupTVSourceSwitch();
-      }
-      if (this.deviceConfig.partyModeEnabled === true) {
-        this.setupPartySwitch();
-      }
-      if (this.deviceConfig.playingSensorEnabled === true) {
-        this.setupPlayingSensor();
-      }
-      this.setupAnnouncementSwitches();
+      // Fill in bass range and level (service already exists)
+      await this.loadBassState();
 
       // Store configured presets on device so hardware buttons trigger WebSocket events
       await this.storePresetsOnDevice();
