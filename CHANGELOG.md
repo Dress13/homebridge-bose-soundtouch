@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.25.3
+- **Fix: Bass and Multi-Room showing "No Response"** - When a speaker answered late after a Homebridge start, the Bass and Multi-Room tiles (and the optional TV Source, Party Mode, playing sensor and announcement switches) were added to the accessory after it was already published. They then got new internal IDs on every start and Apple Home kept showing "No Response" for them. All tiles are now created right at start; the values are filled in as soon as the speaker answers.
+- **After updating** - Restart Homebridge once. If the two tiles still show "No Response" afterwards, remove the speaker from Apple Home and add it again.
+
 ## v1.25.2
 - **Shuffle without the 2-second false start** - With shuffle on, Spotify already starts on a random track, so the plugin no longer starts a song and immediately skips to another one. It only intervenes when Spotify's shuffle setting differs from the preset (e.g. after someone switched it off in the Spotify app).
 - **Fix: first press sometimes did nothing** - Occasionally the speaker hangs in "buffering" after the start. The plugin now notices this after 8 seconds and starts again by itself (up to two more times).
